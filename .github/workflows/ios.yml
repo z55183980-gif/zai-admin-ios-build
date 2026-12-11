@@ -49,7 +49,7 @@ jobs:
           path: private-source
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
           sparse-checkout: |
             /ios/
             /scripts/
@@ -72,15 +72,21 @@ jobs:
             exit 1
           fi
 
-      - name: Compile native simulator application
+      - name: Choose the simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          device_id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for v in d["devices"].values() for x in v if x["name"].startswith("iPhone")))')
+          echo "SIMULATOR_ID=$device_id" >> "$GITHUB_ENV"
+
+      - name: Compile application and tests
         shell: bash
         working-directory: private-source
         run: |
-          if ! xcodebuild -quiet -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
-            -configuration Debug -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
+          if ! xcodebuild -quiet build-for-testing -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
+            -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath "$RUNNER_TEMP/native-derived" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build \
+            ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             > "$RUNNER_TEMP/native-build.log" 2>&1; then
             echo '::error::Native compilation failed; reproduce in the private repository.'
             exit 1
@@ -91,12 +97,14 @@ jobs:
         working-directory: private-source
         run: |
           if ! bash -euo pipefail <<'PRIVATE' > "$RUNNER_TEMP/native-tests.log" 2>&1
-          device_id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for v in d["devices"].values() for x in v if x["name"].startswith("iPhone")))')
-          xcodebuild -quiet test -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
-            -configuration Debug -destination "platform=iOS Simulator,id=$device_id" \
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+          xcodebuild test-without-building -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
+            -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90 \
             -derivedDataPath "$RUNNER_TEMP/native-derived" \
             -resultBundlePath "$RUNNER_TEMP/native-tests.xcresult" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+            ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           PRIVATE
           then
             echo '::error::Native tests failed; reproduce in the private repository.'
@@ -179,6 +187,7 @@ jobs:
           ipa_path=$(find "$RUNNER_TEMP/native-export" -maxdepth 1 -name '*.ipa' -print -quit)
           test -n "$ipa_path"
           echo "IPA_PATH=$ipa_path" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$build_number" >> "$GITHUB_ENV"
           PRIVATE
           then
             echo '::error::Archive or export failed; reproduce in the private repository.'
@@ -195,6 +204,90 @@ jobs:
           api-key-id: ${{ vars.APPSTORE_API_KEY_ID }}
           api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
           wait-for-processing: 'true'
+
+      - name: Add build to TestFlight groups
+        if: inputs.upload_testflight
+        shell: bash
+        env:
+          ASC_ISSUER_ID: ${{ vars.APPSTORE_ISSUER_ID }}
+          ASC_KEY_ID: ${{ vars.APPSTORE_API_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+          TESTFLIGHT_GROUPS: ${{ vars.TESTFLIGHT_GROUPS }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet --disable-pip-version-check 'pyjwt[crypto]==2.10.1'
+          "$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+          import jwt
+
+          API = "https://api.appstoreconnect.apple.com/v1"
+          bundle_id = os.environ["IOS_BUNDLE_ID"]
+          build_number = os.environ["BUILD_NUMBER"]
+          wanted = {name.strip() for name in os.environ.get("TESTFLIGHT_GROUPS", "").split(",") if name.strip()}
+
+          def token():
+              now = int(time.time())
+              return jwt.encode({"iss": os.environ["ASC_ISSUER_ID"], "iat": now, "exp": now + 1200, "aud": "appstoreconnect-v1"},
+                                os.environ["ASC_PRIVATE_KEY"], algorithm="ES256", headers={"kid": os.environ["ASC_KEY_ID"], "typ": "JWT"})
+
+          def call(method, path, body=None):
+              request = urllib.request.Request(API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                               headers={"Authorization": f"Bearer {token()}", "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      raw = response.read()
+                      return response.status, json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as error:
+                  return error.code, json.loads(error.read() or b"{}")
+
+          status, apps = call("GET", "/apps?" + urllib.parse.urlencode({"filter[bundleId]": bundle_id, "limit": 1}))
+          if status != 200 or not apps.get("data"):
+              sys.exit(f"::error::App {bundle_id} not found (HTTP {status})")
+          app_id = apps["data"][0]["id"]
+
+          build_id = None
+          for attempt in range(20):
+              status, builds = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "limit": 5}))
+              if status == 200 and builds.get("data"):
+                  item = builds["data"][0]
+                  state = (item.get("attributes") or {}).get("processingState", "")
+                  if state in ("FAILED", "INVALID"):
+                      sys.exit(f"::error::Build {build_number} processing failed (state={state})")
+                  if state == "VALID":
+                      build_id = item["id"]
+                      break
+                  print(f"Build {build_number} is still {state or 'processing'} (attempt {attempt + 1}/20)...")
+              time.sleep(15)
+          if not build_id:
+              sys.exit(f"::error::Build {build_number} did not reach VALID state in App Store Connect")
+
+          status, groups = call("GET", f"/apps/{app_id}/betaGroups?limit=200")
+          if status != 200:
+              sys.exit(f"::error::Could not list TestFlight groups (HTTP {status})")
+          chosen = [group for group in groups.get("data", [])
+                    if (not wanted or group["attributes"]["name"] in wanted) and not group["attributes"].get("hasAccessToAllBuilds")]
+          missing = wanted - {group["attributes"]["name"] for group in groups.get("data", [])}
+          if missing:
+              print(f"::warning::TestFlight groups not found: {', '.join(sorted(missing))}")
+          if not chosen:
+              print("No TestFlight group needs this build added.")
+              sys.exit(0)
+
+          waits = (10, 15, 20, 30, 30, 30, 30)
+          for attempt in range(len(waits) + 1):
+              status, body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
+                                  {"data": [{"type": "betaGroups", "id": group["id"]} for group in chosen]})
+              if status in (200, 204):
+                  break
+              if status in (404, 429, 500, 502, 503, 504) and attempt < len(waits):
+                  print(f"Adding build {build_number} to groups returned HTTP {status}, retrying in {waits[attempt]}s ({attempt + 1}/{len(waits)})...")
+                  time.sleep(waits[attempt])
+                  continue
+              sys.exit(f"::error::Could not add build {build_number} to groups (HTTP {status}): {json.dumps(body)[:500]}")
+          print(f"Build {build_number} added to: {', '.join(group['attributes']['name'] for group in chosen)}")
+          PY
+          rm -rf "$RUNNER_TEMP/asc-venv"
 
       - name: Encrypt failed compilation diagnostics
         if: failure()
@@ -238,6 +331,6 @@ jobs:
           if [[ "${PROFILE_UUID:-}" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
             rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
           fi
-          rm -rf "$GITHUB_WORKSPACE/private-source" "$RUNNER_TEMP/native-derived" "$RUNNER_TEMP/native-tests.xcresult" "$RUNNER_TEMP/native-archive.xcarchive" "$RUNNER_TEMP/native-export" "$HOME/private_keys"
+          rm -rf "$GITHUB_WORKSPACE/private-source" "$RUNNER_TEMP/native-derived" "$RUNNER_TEMP/native-tests.xcresult" "$RUNNER_TEMP/native-archive.xcarchive" "$RUNNER_TEMP/native-export" "$RUNNER_TEMP/asc-venv" "$HOME/private_keys"
           rm -f "$RUNNER_TEMP"/native-*.log "$RUNNER_TEMP/native-certificate.p12" "$RUNNER_TEMP/native-profile.mobileprovision" "$RUNNER_TEMP/native-profile.plist" "$RUNNER_TEMP/native-export.plist"
           exit 0
